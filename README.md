@@ -80,7 +80,7 @@ printf '.lake/\n' > .gitignore
 lake build
 git init
 git add Demo.lean lean-toolchain lakefile.toml .gitignore
-git -c user.name=ahartikainen -c user.email=hartikainen.ari@gmail.com commit -m "Demo proof task"
+git commit -m "Demo proof task"
 axiomproof check --project "$PWD"
 axiomproof task --project "$PWD" --file Demo.lean --line 2 --theorem demo_swap \
   --output ~/local-ai/axiomproof/demo-task.json
