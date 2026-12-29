@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "axiomproof"
+version = "0.1.0"
+description = "Model-independent, compiler-guided Lean proof generation and review"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+axiomproof = "axiomproof.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["axiomproof*"]

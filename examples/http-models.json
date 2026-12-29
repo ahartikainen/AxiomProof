@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "models": [
+    {
+      "id": "my-local-chat-model",
+      "backend": "http",
+      "url": "http://127.0.0.1:8080/v1/chat/completions",
+      "model": "REPLACE_WITH_SERVER_MODEL_ID",
+      "protocol": "chat",
+      "send_seed": true
+    },
+    {
+      "id": "my-local-completion-model",
+      "backend": "http",
+      "url": "http://127.0.0.1:8081/completion",
+      "protocol": "completion"
+    }
+  ]
+}

@@ -1,0 +1,20 @@
+{
+  "purpose": "Planning note only, not a proof-batch runner manifest",
+  "project": "AxiomAD",
+  "candidate_scope": "Extrema preparation adapter: Vec ActiveWord to KeyInput, preserve length, order and both words",
+  "source_paths_to_confirm_at_checkout": [
+    "research/l4-campaign/extrema_preparation_adapter.rs",
+    "research/l4-campaign/extrema_preparation_tests.rs",
+    "research/l4-campaign/NativeExtremaPreparationProof.lean",
+    "research/l4-campaign/NativeSeededWrapperProof.lean"
+  ],
+  "requirements": [
+    "Identify the actual Rust function and exact dependency closure",
+    "Fresh pinned Charon/Aeneas extraction tied to committed Rust source",
+    "Freeze the Lean refinement statement and retain native extraction locks",
+    "Kernel and axiom checks of the actual extracted adapter theorem",
+    "Independent native tests and semantic negative controls",
+    "Review the project's native proof receipt; no wider L4 claim"
+  ],
+  "status": "needs_current_checkout_and_reviewed_manifest"
+}

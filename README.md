@@ -1,0 +1,197 @@
+# AxiomProof 0.1.0
+
+A standalone, model-independent Python package for compiler-guided Lean proof generation.
+No model weights, provider accounts, training, downloads, or third-party Python packages
+are required by AxiomProof itself. Models and project tools are supplied by the user.
+
+## First install (WSL)
+
+Use the active Python environment you actually want. The existing benchmark and
+`lean-lsp-mcp` are optional; no second environment is required.
+
+```bash
+source ~/venv/bin/activate
+python -m pip install /mnt/e/LocalModels/axiomproof-0.1.0-py3-none-any.whl
+axiomproof --version
+axiomproof check
+```
+
+The wheel is local, not published to PyPI. The source archive can instead be unpacked
+and installed with `python -m pip install .` or `python -m pip install -e .`.
+
+Linux/WSL is the supported proof execution target in this release. Git, elan, Lake,
+Lean, Bubblewrap, prlimit and compiled project imports are required for verification.
+The project must be trusted, including its installed dependencies and build scripts.
+AxiomProof does not install or upgrade Lean, Rust or native tools.
+
+## Select models, not providers
+
+AxiomProof uses a simple generation protocol: input is a prompt, output budget,
+temperature, seed and timeout; output is text, optional finish reason and token usage.
+The proof verifier never depends on model choice.
+
+```bash
+mkdir -p ~/local-ai/axiomproof
+axiomproof discover --root /mnt/e/LocalModels/models \
+  --server ~/local-ai/llama.cpp/build/bin/llama-server \
+  --context 8192 --output ~/local-ai/axiomproof/models-all.json
+axiomproof models --config ~/local-ai/axiomproof/models-all.json
+```
+
+Without a quantization filter all GGUFs are considered. For a smaller inventory use
+`--quant 'q4|mxfp4'`, `--quant q6`, `--quant q8`, or `--quant 'bf16|f16'` and
+a different output filename. Quantization matching is based on filenames, not tensor
+metadata. Discovery validates GGUF header and all split-file headers, not full tensor
+integrity, runtime compatibility, or memory fit. The config has exact ids based on
+relative paths (including first shard and extension) to avoid collisions. MTP and
+ordinary model files are distinct. Edit each model's `args` and `context` for your
+llama.cpp build and hardware; no quant or model is preferred. The managed server starts
+one model at a time. If your build requires `--load-mode none`, add it to that entry's
+args. Chat is the default; set `"protocol": "completion"` for raw llama.cpp completion.
+
+Other adapters are in `examples/http-models.json`. HTTP chat uses a complete
+OpenAI-compatible chat-completion endpoint (e.g. llama.cpp, local servers implementing
+that protocol); raw completion uses llama.cpp's /completion schema. Choose the exact
+remote server model id yourself; some endpoints require `send_seed: false`.
+Non-loopback HTTP destinations are refused unless `--allow-remote` is set; this
+explicitly gives permission to transmit the proof source. HTTP proxy and redirects
+are disabled. Set `api_key_env` to an environment variable NAME if required.
+Never put credentials in the config or prompt.
+
+For other inference systems a user-defined executable can adapt their interface:
+```json
+{"id":"my-adapter","backend":"command","model":"my-selected-model",
+ "argv":["python","/home/user/my_model_adapter.py"]}
+```
+The trusted executable receives JSON on stdin (prompt, model, max_tokens, temperature,
+seed, timeout) and must output JSON on stdout (text, optional usage.completion_tokens).
+It runs with the user's permissions; only select trusted adapters. It is not a
+model-submission sandbox. Noncompatible model formats need a suitable inference runtime.
+
+## Safe first Lean proof: isolated demo
+
+Extract the source archive, then copy the demo to a new directory. No Axiom projects
+are modified. The demo uses core Lean, no Mathlib.
+
+```bash
+cp -r examples/demo ~/local-ai/axiomproof-demo
+cd ~/local-ai/axiomproof-demo
+printf '.lake/\n' > .gitignore
+lake build
+git init
+git add Demo.lean lean-toolchain lakefile.toml .gitignore
+git -c user.name=ahartikainen -c user.email=hartikainen.ari@gmail.com commit -m "Demo proof task"
+axiomproof check --project "$PWD"
+axiomproof task --project "$PWD" --file Demo.lean --line 2 --theorem demo_swap \
+  --output ~/local-ai/axiomproof/demo-task.json
+axiomproof models --config ~/local-ai/axiomproof/models-all.json
+read -r -p "Copy exact selected model id: " MODEL
+axiomproof run --project "$PWD" \
+  --task ~/local-ai/axiomproof/demo-task.json \
+  --config ~/local-ai/axiomproof/models-all.json --model "$MODEL" \
+  --candidates 8 --seconds 180 --startup-timeout 1800 \
+  --output ~/local-ai/axiomproof/demo-run-$(date +%Y%m%d-%H%M%S)
+```
+
+The same command works with any selected adapter. Repeat `--model "$OTHER_ID"`
+to try fallback models sequentially, stopping after the first verified patch.
+Each model receives its own budget. No model is selected automatically.
+
+## Real project
+
+1. Use a clean committed checkout at the repository root, with the pinned Lean and
+   compiled/importable dependency builds (typically `lake build` of dependencies).
+2. `axiomproof scan --project /path/to/checkout --output /outside/holes.json` inventories
+   indented standalone sorry lines. It is NOT a Lean AST parser: review each candidate.
+3. `axiomproof task --project ... --file ... --line ... --theorem ... --output ...`
+   freezes one chosen hole, exact source hash, theorem name and git commit. The fully
+   qualified public theorem must be importable. Use the actual project axiom policy:
+   default is **zero axioms**; append e.g. `--allow-axiom propext` only if already
+   permitted by the project. Classical.choice and Quot.sound are other supported
+   standard foundations. No arbitrary axioms and no sorryAx are accepted for candidates.
+4. `axiomproof run ...` checks the baseline first (the selected theorem must depend
+   on sorryAx), searches 1–100 candidate bodies with diverse strategies and bounded
+   Lean feedback repair, validates each candidate in a fresh sandbox, and separately
+   imports its compiled module to audit the theorem. It never prompts for arbitrary
+   file edits; only the approved hole is replaced. Add `--knowledge PATH` for a
+   reviewed project guide (up to 32,000 characters, no automatic retrieval).
+   External compiled Lean dependency paths outside .lake/toolchain need explicit
+   approval with `--dependency-root /exact/compiled/dependency/path` (repeat if needed).
+   This exposes only matching LEAN_PATH entries read-only inside the sandbox.
+5. Inspect result.json, baseline.log, candidate-*.lean/.log and proof.patch. A patch
+   is produced only on independent target-axiom success, frozen-source recheck, and
+   Git apply dry run. The original source is unchanged. Review it and run the project's
+   full build, tests, and existing audit before any integration. Example:
+   `git apply --check /path/to/proof.patch` then, if approved, `git apply /path/to/proof.patch`.
+   No automatic commit, push or merge.
+
+The compiled-import verifier uses the existing project's cached .olean dependencies.
+It does not replace a clean full-project rebuild or repository-specific audits.
+Files with private/unexported theorems, exotic identifiers, non-standalone sorry,
+module-specific relative paths, or unsupported generated code may need a different
+workflow. Only one reviewed hole is solved per invocation; separate patches touching
+the same file are not automatically composed. No unattended cross-task dependency
+scheduler, resume/retry queue, LSP integration, or auto modification in this v0.1.
+Candidate count and completion budgets are bounded per model; token counts are charged
+from backend reports or reserved maximum when absent, not a tokenizer-exact cap for
+uncooperative endpoints. A model may still have its own context limitations.
+
+## Quantization benchmark (existing S1.1)
+
+AxiomProof does not change benchmark tasks or scores. The compatibility command
+forwards to the already installed benchmark runner.
+
+```bash
+cd ~/local-ai/lean-agent-benchmark
+source tools/lean_env.sh
+axiomproof benchmark --project "$PWD" -- discover --quant all --context 8192 \
+  --output models-screen-all.json
+axiomproof benchmark --project "$PWD" -- run --config models-screen-all.json \
+  --models all --tasks D1-01 --candidates 2 --seconds 120 \
+  --startup-timeout 1800 --max-tokens 512 --total-tokens 1024
+```
+
+This is a quick single-task functionality screen, not an accuracy ranking.
+S1.1 with a fixed set of tasks, equal budgets and repeated seeds remains the
+comparability benchmark. Use its own separate model config, which has a different
+schema from AxiomProof's. It can take substantial time because each model loads.
+No benchmark is run automatically by package installation.
+
+## Rust / AxiomAD native pilot
+
+The model may eventually propose Lean refinements for extracted Rust. It is never
+the verification authority. Charon extracts the actual committed Rust source,
+Aeneas lowers it to Lean, and the project's pinned proof runner verifies that
+exact extraction, refinement, audits and semantic mutation controls. A mathematical
+reference proof alone is not a native correspondence proof, and a passing native
+test alone is not L4 certification.
+
+The `native` command delegates to a **trusted existing AxiomAD** proof-batch runner
+using a copy of the exact committed checkout. It explicitly requires the existing
+manifest and pinned installation roots; it does not invent a proof-batch manifest,
+translate arbitrary Rust, or silently change versions. By default it only plans.
+The optional `--execute` runs the trusted project commands with user privileges,
+out of the original working tree (not the model sandbox); the underlying runner
+owns its dependency handling and native evidence checks.
+
+```bash
+axiomproof native --project "$AXIOMAD" --manifest "$MANIFEST" \
+  --mathlib "$MATHLIB" --aeneas "$AENEAS" --nightly "$NIGHTLY_SYSROOT" \
+  --output ~/local-ai/axiomproof/native-plan-$(date +%Y%m%d-%H%M%S)
+```
+
+For example, the supplied AxiomAD agent guide describes the existing Closure 09
+manifest and a separate extrema adapter pilot. Confirm the current file paths and
+exact versions on your checkout. The pilot planning note is in
+`examples/axiomad-native-pilot.json`; it is not executable or a certification.
+Run the plan first, then repeat with a fresh `--output` and `--execute` only when
+the plan and tool pins are correct. Review the project proof receipts. No native
+proof is claimed simply from process exit status.
+
+## Verification performed for this release
+
+Python unit tests use temporary Git repositories and mock the Lean verifier,
+and validate discovery, parser, adapter calls, repair feedback, axiom rejection,
+snapshot and patch safety. Live Lean compilation, Bubblewrap namespace operation
+with Lean, actual LLM calls, Charon/Aeneas translation and AxiomAD proof-batch
+execution require your environment and were not run while building this package.
