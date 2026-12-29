@@ -104,15 +104,14 @@ jobs:
           sudo apt-get install -y --no-install-recommends bubblewrap
           bwrap --unshare-all --die-with-parent --ro-bind /usr /usr --ro-bind /lib /lib --ro-bind /lib64 /lib64 --proc /proc --dev /dev -- /usr/bin/true
       - name: Install pinned Lean toolchain
-        uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1
-        with:
-          lake-package-directory: examples/demo
-          auto-config: 'false'
-          build: 'false'
-          test: 'false'
-          lint: 'false'
-          use-github-cache: 'false'
-          use-mathlib-cache: 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          toolchain="$(cat examples/demo/lean-toolchain)"
+          curl --proto '=https' --tlsv1.2 -fsSL https://elan.lean-lang.org/elan-init.sh | sh -s -- -y --default-toolchain "$toolchain"
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/lean" --version
+          "$HOME/.elan/bin/lake" --version
       - name: Install AxiomProof
         run: python -m pip install .
       - name: Check real proof search and verification
