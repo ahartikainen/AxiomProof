@@ -39,6 +39,7 @@ def main():
     )
     target = project / "Demo.lean"
     target.write_text(source, encoding="utf-8")
+    (project / "Second.lean").write_text(source, encoding="utf-8")
     (project / ".gitignore").write_text(".lake/\nlake-manifest.json\n", encoding="utf-8")
     run("git-init", "git", "init", "-q")
     run("git-add", "git", "add", ".")
@@ -49,7 +50,7 @@ def main():
     cli("check", "check", "--project", str(project))
     cli("scan", "scan", "--project", str(project), "--output", str(evidence / "holes.json"))
     holes = json.loads((evidence / "holes.json").read_text())
-    assert len(holes) == 1 and holes[0]["file"] == "Demo.lean", holes
+    assert len(holes) == 2 and holes[0]["file"] == "Demo.lean", holes
     task = evidence / "task.json"
     cli("task", "task", "--project", str(project), "--file", "Demo.lean",
         "--line", str(holes[0]["line"]), "--theorem", "demo_swap",
@@ -97,6 +98,27 @@ def main():
     assert replay["charged_tokens"] == 0 and replay["replay"], replay
     assert (replay_output / "model-001" / "proof.patch").read_bytes() == patch.read_bytes()
     assert target.read_text(encoding="utf-8") == source
+    selection = evidence / "campaign-selection.json"
+    selection.write_text(json.dumps({"schema": 1, "tasks": [
+        {"id": f"task-{i}", "file": hole["file"], "line": hole["line"],
+         "theorem": "demo_swap"} for i, hole in enumerate(holes, 1)]}))
+    queue = evidence / "campaign-queue.json"
+    cli("campaign-plan", "campaign-plan", "--project", str(project),
+        "--selection", str(selection), "--output", str(queue))
+    campaign = evidence / "campaign-run"
+    campaign_args = ["campaign", "--project", str(project), "--queue", str(queue),
+        "--config", str(config), "--model", "ci-fixture", "--seed", "42",
+        "--candidates", "3", "--seconds", "200", "--task-seconds", "80",
+        "--verify-seconds", "45", "--max-tokens", "64", "--total-tokens", "192",
+        "--output", str(campaign)]
+    cli("campaign-run", *campaign_args)
+    summary = json.loads((campaign / "summary.json").read_text())
+    assert summary["verified_tasks"] == 2 and summary["verified_pairs"] == 2, summary
+    assert len(summary["sessions"][0]["loads"]) == 1, summary
+    cli("campaign-resume", *campaign_args, "--resume")
+    summary = json.loads((campaign / "summary.json").read_text())
+    assert summary["verified_tasks"] == 2 and not summary["sessions"][-1]["loads"], summary
+    run("campaign-checkout-clean", "git", "diff", "--exit-code", "HEAD")
     (evidence / "smoke-result.json").write_text(json.dumps({
         "result": "PASS",
         "baseline_sorry": True,
@@ -107,6 +129,8 @@ def main():
         "patch_applicable": True,
         "echoed_declaration_verified": True,
         "saved_responses_replayed": True,
+        "multi_task_campaign_verified": True,
+        "resume_skipped_completed": True,
     }, indent=2) + "\n", encoding="utf-8")
     print("Real Lean smoke test passed.", flush=True)
 

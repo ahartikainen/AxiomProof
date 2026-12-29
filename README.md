@@ -242,3 +242,94 @@ original response hashes, and never modifies previous run evidence. It requires
 the same compiled dependencies (and explicit external roots, if any). Live runs
 also report model startup progress and parser rejections; a format-only failure
 is distinguished from rejected Lean proofs.
+
+## Persistent proof campaigns (0.2.0)
+
+Campaigns process a **reviewed, frozen queue** in model-major order. A local
+llama-server stays loaded for multiple independent proof tasks; only one model
+is started at a time. HTTP and trusted command adapters remain selectable.
+For a command adapter, AxiomProof reuses the adapter, not necessarily its
+underlying model process.
+
+- `fallback`: stop attempting a task once any selected model verifies it.
+- `compare`: attempt every selected model on every eligible task.
+- `--seconds`: wall-clock budget **per invocation**, including baseline checks,
+  startup and search. Process shutdown, local Git operations and a bounded HTTP
+  health request can extend the deadline slightly.
+- `--task-seconds`, `--candidates`, `--max-tokens`, `--total-tokens`:
+  per model/task limits. Up to 100 generation requests and distinct proof bodies;
+  duplicates are not checked twice within a trial.
+- `--lean-threads 2`: limits Lean compile and independent audit workers; a
+  detected resource failure retries verification once within the same budget.
+  Compiler failures feed the existing branch-and-repair search; resource failures
+  and verification timeouts are recorded separately and remain retryable.
+- `--resume`: keep the same output directory, queue, model IDs/configuration,
+  knowledge file and search settings. Only the invocation time budget can
+  change. Completed pairs are skipped; interrupted, infrastructure-failed or
+  campaign-deadline-cutoff pairs get a new attempt directory. A normal completed
+  but unsuccessful task is not repeated. The resumed trial starts from scratch
+  for that pair, not from its previous search tree.
+- Output is patch-only. No automatic application, commit or push. Each patch is
+  independently verified against its original snapshot, not against other
+  generated patches. Review, combine and re-verify before integrating them.
+
+### First run: existing v0.2 benchmark
+
+The following adapts the existing catalog (30 tasks, levels 1–6), preserving its
+statements, preludes and imports and allowing the same three standard Lean
+axioms. It creates a separate Git fixture and uses the existing compiled Mathlib
+dependency cache. It does not update or download Mathlib. The original project
+must have its pinned Lean toolchain and populated Lake package cache. Do not run
+`lake update` in the fixture; it shares the trusted package cache.
+
+```bash
+WORK=~/local-ai/axiomproof-work
+BENCH=~/local-ai/lean-agent-benchmark
+FIXTURE="$WORK/benchmark-$(date +%Y%m%d-%H%M%S)"
+axiomproof benchmark-prepare --benchmark "$BENCH" --levels 1 2 --output "$FIXTURE"
+axiomproof check --project "$FIXTURE/project" --dependency-root "$BENCH/.lake"
+axiomproof models --config "$WORK/models.json"
+MODEL="DeepSeek-Prover-V2-7B/DeepSeek-Prover-V2-7B-Q6_K.gguf"
+RUN="$WORK/campaign-$(date +%Y%m%d-%H%M%S)"
+axiomproof campaign --project "$FIXTURE/project" --queue "$FIXTURE/queue.json" \
+    --dependency-root "$BENCH/.lake" --config "$WORK/models.json" --model "$MODEL" \
+    --mode compare --seconds 1800 --task-seconds 90 --candidates 8 \
+    --startup-timeout 600 --max-tokens 512 --total-tokens 4096 \
+    --lean-threads 2 --output "$RUN"
+```
+
+Add repeated `--model` options for a controlled comparison. Use `--levels 1 2 3
+4 5 6` for all 30 benchmark tasks. The generated benchmark is a proof-search
+adaptation, not an exact reproduction of historical direct/repair/multi-lemma
+experimental protocols. Baselines that fail compilation or the axiom gate are
+reported separately. Review `summary.json` for model/task status, counts,
+session startup times and relative evidence directories. A complete campaign
+may still have zero solved tasks; CLI exit 0 means the queue completed, not
+that every proof succeeded. Exit 1 means paused/retryable work remains.
+
+### Real repository
+
+Start with `axiomproof scan --project REPO --output holes.json`. Inspect the
+source, confirm the fully qualified theorem name and allowed standard axioms,
+then write a selection (example):
+
+```json
+{"schema": 1, "tasks": [
+  {"id": "reviewed-hole-1", "file": "MyModule.lean", "line": 42,
+   "theorem": "MyNamespace.target", "allowed_axioms": ["propext"]}
+]}
+```
+
+`axiomproof campaign-plan --project REPO --selection selection.json --output
+queue.json` freezes the commit, file hashes, exact hole and approved theorem.
+Run `axiomproof campaign --project REPO --queue queue.json --config models.json
+--model EXACT_ID --seconds 28800 --task-seconds 600 --candidates 32 --output
+RUN`. Add explicitly approved dependency roots or reviewed knowledge as needed.
+The project must already be built and tracked files clean. The 8-hour budget
+includes model startup; repeat with `--resume` and the same output directory if
+necessary. For both workflows, verified patches remain under individual
+`model-NNN/task-NNN/attempt-NNN/proof.patch` paths. Baseline receipts, raw model
+responses, candidate files, Lean diagnostics and audit results are retained.
+Resume identifies model files by shard size and modification time, not by full
+content hash; trusted compiled dependencies and external adapter internals must
+also remain unchanged. Do not change them during a campaign.
