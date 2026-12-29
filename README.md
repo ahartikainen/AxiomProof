@@ -1,4 +1,4 @@
-# AxiomProof 0.1.0
+# AxiomProof 0.1.1
 
 A standalone, model-independent Python package for compiler-guided Lean proof generation.
 No model weights, provider accounts, training, downloads, or third-party Python packages
@@ -11,7 +11,7 @@ Use the active Python environment you actually want. The existing benchmark and
 
 ```bash
 source ~/venv/bin/activate
-python -m pip install /mnt/e/LocalModels/axiomproof-0.1.0-py3-none-any.whl
+python -m pip install /mnt/e/LocalModels/axiomproof-0.1.1-py3-none-any.whl
 axiomproof --version
 axiomproof check
 ```
@@ -218,3 +218,27 @@ not support the needed namespaces. The fixture is not an LLM benchmark.
 CI does not publish to PyPI, create releases, or automatically merge changes.
 The package artifact tests distribution integrity, not the success of the
 separate Lean integration job: review both job statuses before using the package.
+
+## Replay saved responses (0.1.1)
+
+A valid response may contain the frozen declaration immediately followed by its
+proof. AxiomProof can discard a matching declaration header (whitespace variation
+only) for a reviewed hole that begins the tactic body. It does not adopt the
+model's statement, imports or additional commands. Mismatching declarations and
+forbidden tokens remain rejected; all recovered bodies require the existing
+independent Lean kernel and axiom checks. More complex proof holes still require
+a tactic-body response.
+
+To retry previously saved responses after a parser or verification fix, without
+loading the model, use a fresh output directory:
+
+```bash
+axiomproof replay --project /path/to/unchanged/checkout \
+  --run /path/to/old/run --output /path/to/new/replay-run
+```
+
+Replay checks the exact original task snapshot and baseline again, records the
+original response hashes, and never modifies previous run evidence. It requires
+the same compiled dependencies (and explicit external roots, if any). Live runs
+also report model startup progress and parser rejections; a format-only failure
+is distinguished from rejected Lean proofs.

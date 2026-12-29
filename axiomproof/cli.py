@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime, timezone
 import importlib.metadata
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -81,6 +82,15 @@ def parser():
     r.add_argument("--memory-mib", type=positive, default=8192)
     r.add_argument("--seed", type=int, default=42)
     r.add_argument("--temperature", type=float, default=0.4)
+    replay = sub.add_parser("replay", help="Verify saved responses without inference")
+    project_arg(replay)
+    output_arg(replay)
+    replay.add_argument("--run", required=True, type=Path, help="Previous AxiomProof run directory")
+    replay.add_argument("--candidates", type=positive, default=100)
+    replay.add_argument("--seconds", type=positive, default=180, help="Verification seconds per model")
+    replay.add_argument("--verify-seconds", type=positive, default=90)
+    replay.add_argument("--memory-mib", type=positive, default=8192)
+    replay.add_argument("--dependency-root", action="append", default=[], type=Path)
     b = sub.add_parser("benchmark", help="Forward to installed S1.1 benchmark (unchanged)")
     project_arg(b)
     b.add_argument("args", nargs=argparse.REMAINDER)
@@ -118,6 +128,16 @@ def check(args):
     return 0
 
 
+def check_baseline(project, task, source, out, args):
+    verifier = LeanVerifier(project, args.memory_mib, args.dependency_root)
+    axioms, detail = verifier.check(source, task["theorem"], args.verify_seconds)
+    (out / "baseline.log").write_text(detail)
+    write_json(out / "baseline.json", {"axioms": axioms, "lean": verifier.version})
+    if axioms is None or "sorryAx" not in axioms or not set(axioms) - {"sorryAx"} <= set(task["allowed_axioms"]):
+        raise RuntimeError("Baseline target must compile, depend on sorryAx, and have no other unapproved axioms; see baseline.log")
+    return verifier
+
+
 def run(args):
     project, out = args.project.resolve(), args.output.resolve()
     if out.is_relative_to(project):
@@ -143,12 +163,7 @@ def run(args):
         "startup_timeout": args.startup_timeout, "memory_mib": args.memory_mib,
         "allow_remote": args.allow_remote, "dependency_roots": [str(p) for p in args.dependency_root],
     })
-    verifier = LeanVerifier(project, args.memory_mib, args.dependency_root)
-    axioms, detail = verifier.check(source, task["theorem"], args.verify_seconds)
-    (out / "baseline.log").write_text(detail)
-    write_json(out / "baseline.json", {"axioms": axioms, "lean": verifier.version})
-    if axioms is None or "sorryAx" not in axioms or not set(axioms) - {"sorryAx"} <= set(task["allowed_axioms"]):
-        raise RuntimeError("Baseline target must compile, depend on sorryAx, and have no other unapproved axioms; see baseline.log")
+    verifier = check_baseline(project, task, source, out, args)
     results = []
     summary = {"task": task["id"], "commit": task["commit"], "models": results,
                "created": datetime.now(timezone.utc).isoformat(), "mode": "patch_only"}
@@ -161,6 +176,7 @@ def run(args):
         try:
             with open_model(spec, dest, args.startup_timeout, args.allow_remote) as provider:
                 elapsed = time.monotonic() - started
+                print(f"  model ready in {elapsed:.1f}s", flush=True)
                 row = search(project, task, source, verifier, provider, dest,
                              candidates=args.candidates, seconds=args.seconds, max_tokens=args.max_tokens,
                              total_tokens=args.total_tokens, verify_seconds=args.verify_seconds,
@@ -181,6 +197,54 @@ def run(args):
             print(f"Verified proof patch: {dest / 'proof.patch'}")
             return 0
     print(f"No verified patch. Results: {out}")
+    return 1
+
+
+def replay_run(args):
+    project, previous, out = args.project.resolve(), args.run.resolve(), args.output.resolve()
+    if out.is_relative_to(project) or out.is_relative_to(previous):
+        raise ValueError("Replay output must be outside the original checkout and run")
+    if not 1 <= args.candidates <= 100:
+        raise ValueError("Candidates must be in [1,100]")
+    task = read_json(previous / "task.json")
+    source = load_task(project, task)
+    # Only read the documented response file format; never load model config or start a model.
+    directories = sorted(p for p in previous.iterdir() if p.is_dir() and not p.is_symlink()
+                         and re.fullmatch(r"model-[0-9]+", p.name))
+    batches = []
+    for directory in directories:
+        paths = sorted(p for p in directory.iterdir() if p.is_file() and not p.is_symlink()
+                       and re.fullmatch(r"request-[0-9]+\.json", p.name))
+        if paths:
+            batches.append((directory, paths))
+    if not batches:
+        raise ValueError("No saved request-NNN.json responses found")
+    out.mkdir(parents=True, mode=0o700, exist_ok=False)
+    write_json(out / "task.json", task)
+    write_json(out / "settings.json", {"source_run": str(previous), "mode": "replay",
+               "candidates": args.candidates, "seconds_per_model": args.seconds,
+               "verify_seconds": args.verify_seconds, "memory_mib": args.memory_mib,
+               "dependency_roots": [str(p) for p in args.dependency_root]})
+    verifier = check_baseline(project, task, source, out, args)
+    results = []
+    summary = {"task": task["id"], "commit": task["commit"], "models": results,
+               "created": datetime.now(timezone.utc).isoformat(), "mode": "replay",
+               "source_run": str(previous)}
+    for directory, paths in batches:
+        dest = out / directory.name
+        dest.mkdir()
+        print(f"Replaying {directory.name}: {len(paths)} saved responses", flush=True)
+        row = search(project, task, source, verifier, None, dest,
+                     candidates=args.candidates, seconds=args.seconds, max_tokens=0,
+                     total_tokens=0, verify_seconds=args.verify_seconds,
+                     seed=0, temperature=0, replay_paths=paths)
+        row.update(directory=dest.name, source_directory=str(directory), backend="replay")
+        results.append(row)
+        write_json(out / "summary.json", summary)
+        if row["status"] == "verified_patch_ready":
+            print(f"Verified proof patch: {dest / 'proof.patch'}")
+            return 0
+    print(f"No verified patch from saved responses. Results: {out}")
     return 1
 
 
@@ -211,6 +275,8 @@ def main(argv=None):
             return 0
         if args.action == "run":
             return run(args)
+        if args.action == "replay":
+            return replay_run(args)
         if args.action == "benchmark":
             forwarded = args.args[1:] if args.args and args.args[0] == "--" else args.args
             return subprocess.call([sys.executable, "-m", "runner.proof_generator", *forwarded], cwd=args.project)

@@ -178,8 +178,13 @@ def open_model(spec, out, startup_timeout, allow_remote=False):
     with (out / "server.log").open("w") as log:
         proc = subprocess.Popen(argv, stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
         started = time.monotonic()
+        next_report = started
         try:
             while time.monotonic() - started < startup_timeout:
+                now = time.monotonic()
+                if now >= next_report:
+                    print(f"  loading model: {now - started:.0f}s", flush=True)
+                    next_report = now + 15
                 if proc.poll() is not None:
                     raise RuntimeError("llama-server exited; see server.log")
                 try:

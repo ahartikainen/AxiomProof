@@ -60,7 +60,7 @@ def main():
         "import json, sys\n"
         "request = json.load(sys.stdin)\n"
         "body = {42: 'exact h', 43: 'exact False.elim ciForbidden', "
-        "44: 'exact ⟨h.2, h.1⟩'}[request['seed']]\n"
+        "44: 'theorem demo_swap (p q : Prop) (h : p ∧ q) : q ∧ p := by\\n  exact ⟨h.2, h.1⟩'}[request['seed']]\n"
         "print(json.dumps({'text': body, 'usage': {'completion_tokens': 16}}))\n",
         encoding="utf-8",
     )
@@ -88,6 +88,15 @@ def main():
     patch = output / "model-001" / "proof.patch"
     run("patch-check", "git", "apply", "--check", str(patch))
     run("original-checkout-clean", "git", "diff", "--exit-code", "HEAD")
+    replay_output = evidence / "replay-run"
+    cli("replay", "replay", "--project", str(project), "--run", str(output),
+        "--candidates", "3", "--seconds", "180", "--verify-seconds", "45",
+        "--output", str(replay_output))
+    replay = json.loads((replay_output / "model-001" / "result.json").read_text())
+    assert replay["status"] == "verified_patch_ready", replay
+    assert replay["charged_tokens"] == 0 and replay["replay"], replay
+    assert (replay_output / "model-001" / "proof.patch").read_bytes() == patch.read_bytes()
+    assert target.read_text(encoding="utf-8") == source
     (evidence / "smoke-result.json").write_text(json.dumps({
         "result": "PASS",
         "baseline_sorry": True,
@@ -96,6 +105,8 @@ def main():
         "axiom_free_proof_verified": True,
         "source_unchanged": True,
         "patch_applicable": True,
+        "echoed_declaration_verified": True,
+        "saved_responses_replayed": True,
     }, indent=2) + "\n", encoding="utf-8")
     print("Real Lean smoke test passed.", flush=True)
 
