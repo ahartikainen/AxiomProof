@@ -1,5 +1,6 @@
 """Frozen proof tasks, sandboxed verification, and bounded search."""
 import difflib
+import json
 import os
 import re
 import shutil
@@ -85,7 +86,49 @@ def load_task(project, task):
     return rooted(project, task["file"]).read_text(encoding="utf-8")
 
 
-def extract(raw, limit):
+def frozen_header(source, task):
+    """Recognize a declaration only when the reviewed hole starts its tactic body.
+
+    Do not guess headers for holes buried inside an already-started proof.
+    The returned text is used solely to discard echoed headers, never as Lean input.
+    """
+    prefix = "\n".join(source.splitlines()[:task["line"] - 1]).rstrip()
+    matches = list(re.finditer(r"^[ ]*(?:theorem|lemma) +(" + NAME.pattern + r")(?=[ \n(:{])",
+                              prefix, re.M))
+    if not matches:
+        return None
+    match = matches[-1]
+    if match[1] not in (task["theorem"], task["theorem"].rsplit(".", 1)[-1]):
+        return None
+    header = prefix[match.start():].strip()
+    if not re.search(r":=\s*by$", header) or len(header) > 16000:
+        return None
+    # A preceding tactic script or intervening declaration is not a header.
+    if len(re.findall(r":=\s*by\b", header)) != 1:
+        return None
+    return header
+
+
+def discard_echo(block, header):
+    """Discard only an exact frozen declaration, allowing whitespace variation."""
+    if not re.match(r"^(?:theorem|lemma)\b", block):
+        return block
+    if not header:
+        raise ValueError("Declaration echo not supported for this proof hole")
+    # Match whitespace runs, not Lean syntax or logical equivalence.
+    pattern = r"[ \n]+".join(re.escape(part) for part in header.split())
+    match = re.match(pattern + r"(?=[ \n]|$)", block)
+    if not match:
+        raise ValueError("Repeated declaration does not match frozen theorem header")
+    rest = block[match.end():]
+    if rest.startswith("\n") or rest.lstrip(" ").startswith("\n"):
+        return textwrap.dedent(rest.lstrip(" ")).strip("\n ")
+    if "\n" in rest:
+        raise ValueError("Repeated declaration has ambiguous inline proof indentation")
+    return rest.strip()
+
+
+def extract(raw, limit, header=None):
     if not isinstance(raw, str) or len(raw) > 160_000:
         return [], ["Missing or oversized response"]
     raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S | re.I)
@@ -99,6 +142,7 @@ def extract(raw, limit):
     for block in reversed((blocks or [raw])[-16:]):
         try:
             body = textwrap.dedent(block).strip("\n ")
+            body = discard_echo(body, header)
             if body.startswith("by\n"):
                 body = textwrap.dedent(body[3:]).strip("\n ")
             elif body.startswith("by ") and "\n" not in body:
@@ -237,58 +281,97 @@ def rank(detail):
 
 
 def search(project, task, source, verifier, provider, out, *, candidates, seconds,
-           max_tokens, total_tokens, verify_seconds, seed, temperature, knowledge=""):
+           max_tokens, total_tokens, verify_seconds, seed, temperature, knowledge="",
+           replay_paths=None):
     start = time.monotonic()
     attempts, seen, repairs = [], set(), {}
     charged = 0
+    parse_rejections = 0
+    request_count = 0
+    replay = replay_paths is not None
+    header = frozen_header(source, task)
+    last_parse_error = None
     status = "exhausted"
     def remaining():
         return seconds - (time.monotonic() - start)
     def receipt(final_status):
         row = {"status": final_status, "task": task["id"], "attempts": attempts,
-               "charged_tokens": charged, "elapsed_s": round(time.monotonic() - start, 3)}
+               "charged_tokens": charged, "elapsed_s": round(time.monotonic() - start, 3),
+               "requests": request_count, "parse_rejections": parse_rejections,
+               "replay": replay}
         write_json(out / "result.json", row)
         return row
 
-    for request in range(candidates):
+    for request in range(min(candidates, len(replay_paths)) if replay else candidates):
         if remaining() <= 0 or len(attempts) >= candidates:
             status = "budget_exhausted"
             break
-        quota = min(max_tokens, total_tokens - charged)
-        if quota <= 0:
-            status = "token_budget"
-            break
-        # First three requests explore, then repair up to two branches per parent.
-        viable = [a for a in attempts if a.get("repairable") and repairs.get(a["id"], 0) < 2]
-        parent = min(viable, key=lambda a: (repairs.get(a["id"], 0), a["rank"], a["id"]), default=None)
-        if request < 3 or request % 5 == 4:
+        if replay:
             parent = None
-        context = render(source, task, "-- TARGET PROOF BODY HERE")
-        prompt = ("Write only the replacement Lean tactic body for the marked hole. "
-                  "Keep all definitions, theorem types and imports immutable. No sorry, admit, native_decide, "
-                  "new declarations or axioms. Preserve tactic indentation. Use actual imported lemmas.\n"
-                  f"Target: {task['theorem']}\nStrategy: {STRATEGIES[request % len(STRATEGIES)]}\n"
-                  f"```lean\n{context}```\n")
-        if knowledge:
-            prompt += "\nReviewed project knowledge (not proof evidence):\n" + knowledge
-        if parent:
-            repairs[parent["id"]] = repairs.get(parent["id"], 0) + 1
-            base = out / f"candidate-{parent['id']:03d}"
-            prompt += "\nRepair this previous body:\n" + base.with_suffix(".body").read_text() + "\nLean diagnostic:\n" + base.with_suffix(".log").read_text()[-6000:]
-        stem = out / f"request-{request+1:03d}"
-        stem.with_suffix(".prompt").write_text(prompt, encoding="utf-8")
-        try:
-            reply = provider.generate(prompt, max_tokens=quota, timeout=remaining(), seed=seed+request, temperature=temperature)
-            write_json(stem.with_suffix(".json"), reply)
-        except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
-            charged += quota
-            stem.with_suffix(".error").write_text(type(exc).__name__ + ": model request failed")
-            status = "adapter_error"
-            break
-        tokens = (reply.get("usage") or {}).get("completion_tokens")
-        charged += tokens if type(tokens) is int and tokens > 0 else quota
-        bodies, errors = extract(reply.get("text"), min(4, candidates - len(attempts)))
-        stem.with_suffix(".parse.log").write_text("\n".join(errors))
+            previous = replay_paths[request]
+            stem = out / f"request-{request+1:03d}"
+            request_count += 1
+            print(f"  replay {previous.name}", flush=True)
+            try:
+                if previous.stat().st_size > 4 * 1024**2:
+                    raise ValueError("Saved response too large")
+                raw = previous.read_bytes()
+                reply = json.loads(raw)
+                if not isinstance(reply, dict):
+                    raise ValueError("Saved response is not a JSON object")
+                write_json(stem.with_suffix(".json"), reply)
+                write_json(stem.with_suffix(".source.json"), {
+                    "source": str(previous), "sha256": digest(raw)})
+            except (OSError, ValueError, TypeError) as exc:
+                stem.with_suffix(".error").write_text(type(exc).__name__ + ": cannot read saved response")
+                parse_rejections += 1
+                continue
+        else:
+            quota = min(max_tokens, total_tokens - charged)
+            if quota <= 0:
+                status = "token_budget"
+                break
+            # First three requests explore, then repair up to two branches per parent.
+            viable = [a for a in attempts if a.get("repairable") and repairs.get(a["id"], 0) < 2]
+            parent = min(viable, key=lambda a: (repairs.get(a["id"], 0), a["rank"], a["id"]), default=None)
+            if request < 3 or request % 5 == 4:
+                parent = None
+            context = render(source, task, "-- TARGET PROOF BODY HERE")
+            prompt = ("Write only the replacement Lean tactic body for the marked hole. "
+                      "Keep all definitions, theorem types and imports immutable. No sorry, admit, native_decide, "
+                      "new declarations or axioms. Preserve tactic indentation. Use actual imported lemmas.\n"
+                      f"Target: {task['theorem']}\nStrategy: {STRATEGIES[request % len(STRATEGIES)]}\n"
+                      f"```lean\n{context}```\n")
+            if last_parse_error:
+                prompt += "\nYour previous response was rejected by the parser: " + last_parse_error + ". Return only the tactic body."
+            if knowledge:
+                prompt += "\nReviewed project knowledge (not proof evidence):\n" + knowledge
+            if parent:
+                repairs[parent["id"]] = repairs.get(parent["id"], 0) + 1
+                base = out / f"candidate-{parent['id']:03d}"
+                prompt += "\nRepair this previous body:\n" + base.with_suffix(".body").read_text() + "\nLean diagnostic:\n" + base.with_suffix(".log").read_text()[-6000:]
+            stem = out / f"request-{request+1:03d}"
+            stem.with_suffix(".prompt").write_text(prompt, encoding="utf-8")
+            request_count += 1
+            print(f"  request {request+1}/{candidates}: generating (up to {quota} tokens)", flush=True)
+            try:
+                reply = provider.generate(prompt, max_tokens=quota, timeout=remaining(), seed=seed+request, temperature=temperature)
+                write_json(stem.with_suffix(".json"), reply)
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+                charged += quota
+                stem.with_suffix(".error").write_text(type(exc).__name__ + ": model request failed")
+                status = "adapter_error"
+                break
+            tokens = (reply.get("usage") or {}).get("completion_tokens")
+            charged += tokens if type(tokens) is int and tokens > 0 else quota
+        bodies, errors = extract(reply.get("text"), min(4, candidates - len(attempts)), header)
+        stem.with_suffix(".parse.log").write_text("\n".join(errors) + ("\n" if errors else ""))
+        if not bodies:
+            parse_rejections += 1
+            last_parse_error = errors[0] if errors else "No candidate body"
+            print(f"  request {request+1}: FORMAT_REJECTED ({last_parse_error})", flush=True)
+        else:
+            last_parse_error = None
         for body in bodies:
             if len(attempts) >= candidates or remaining() <= 0:
                 break
@@ -321,4 +404,6 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
                     (out / "patch-check.log").write_text(log)
                     return receipt("verified_patch_check_failed")
                 return receipt("verified_patch_ready")
+    if status == "exhausted" and not attempts and parse_rejections:
+        status = "format_exhausted"
     return receipt(status)

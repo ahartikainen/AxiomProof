@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from axiomproof.models import CommandModel, HTTPModel, discover, request, selected
-from axiomproof.proofs import extract, load_task, make_task, parse_audit, render, scan, search
+from axiomproof.proofs import frozen_header, extract, load_task, make_task, parse_audit, render, scan, search
 
 
 class Parsing(unittest.TestCase):
@@ -22,6 +22,28 @@ class Parsing(unittest.TestCase):
         for body in ("sorry", "exact sorryAx", "native_decide", "run_tac x", "exact x\n#print axioms x",
                      "exact x\naxiom y : False", 'exact "x"', "<think>unclosed", "exact\tx"):
             self.assertFalse(extract(body, 3)[0], body)
+
+    def test_echoed_frozen_declaration(self):
+        source = "theorem demo_swap (p q : Prop) (h : p ∧ q) : q ∧ p := by\n  sorry\n"
+        header = frozen_header(source, {"theorem": "demo_swap", "line": 2})
+        self.assertIsNotNone(header)
+        for reply in (
+            header + "\n  exact ⟨h.2, h.1⟩",
+            header + " exact ⟨h.2, h.1⟩",
+            "```lean\n" + header.replace(" : q", "\n  : q") + "\n    exact ⟨h.2, h.1⟩\n```",
+        ):
+            self.assertEqual(extract(reply, 3, header)[0], ["exact ⟨h.2, h.1⟩"], reply)
+        for reply in (
+            header.replace("q ∧ p :=", "p ∧ q :=") + "\n  exact h",
+            header.replace("demo_swap", "different") + "\n  exact h",
+            header + "\n  sorry",
+            header + "\n  exact ⟨h.2, h.1⟩\naxiom bad : False",
+            "import Lean\n" + header + "\n  exact ⟨h.2, h.1⟩",
+            header + "\n  exact ⟨h.2, h.1⟩\n#print axioms demo_swap",
+        ):
+            self.assertFalse(extract(reply, 3, header)[0], reply)
+        self.assertFalse(extract(header + "\n  exact h", 3)[0])
+        self.assertIsNone(frozen_header("theorem T : True := by\n  have h : True := by\n    sorry\n", {"theorem": "T", "line": 3}))
 
     def test_audit(self):
         self.assertEqual(parse_audit("'T' does not depend on any axioms", 0, "T"), [])
@@ -120,6 +142,80 @@ class Tasks(unittest.TestCase):
         self.assertEqual((self.project / "T.lean").read_text(), self.source)
         self.assertIn("+  exact True.intro", (out / "proof.patch").read_text())
         self.git("apply", "--check", str(out / "proof.patch"))
+
+    def test_replay_preserves_source_and_rejects_modified_headers(self):
+        class Verifier:
+            def check(self, source, theorem, timeout):
+                return (["sorryAx"], "bad") if "exact bad" in source else ([], "ok")
+        previous = self.base / "old"
+        previous.mkdir()
+        replies = [
+            "theorem T : False := by\n  exact bad",
+            "theorem T : True := by\n  exact bad",
+            "theorem T : True := by\n  exact True.intro",
+        ]
+        paths = []
+        for i, body in enumerate(replies, 1):
+            p = previous / f"request-{i:03d}.json"
+            p.write_text(json.dumps({"text": body, "usage": {"completion_tokens": 30}}))
+            paths.append(p)
+        original = [p.read_bytes() for p in paths]
+        out = self.base / "replay"
+        out.mkdir()
+        result = search(self.project, self.task, self.source, Verifier(), None, out,
+                        candidates=4, seconds=10, max_tokens=0, total_tokens=0,
+                        verify_seconds=2, seed=0, temperature=0, replay_paths=paths)
+        self.assertEqual(result["status"], "verified_patch_ready")
+        self.assertEqual(result["parse_rejections"], 1)
+        self.assertEqual(result["charged_tokens"], 0)
+        self.assertEqual(result["requests"], 3)
+        self.assertTrue(result["replay"])
+        self.assertEqual([a["passed"] for a in result["attempts"]], [False, True])
+        self.assertEqual([p.read_bytes() for p in paths], original)
+        self.assertEqual((self.project / "T.lean").read_text(), self.source)
+        self.assertIn("+  exact True.intro", (out / "proof.patch").read_text())
+        self.git("apply", "--check", str(out / "proof.patch"))
+
+    def test_replay_cli_checks_baseline_without_model(self):
+        from axiomproof.cli import main
+        old = self.base / "old"
+        directory = old / "model-001"
+        directory.mkdir(parents=True)
+        (old / "task.json").write_text(json.dumps(self.task))
+        (directory / "request-001.json").write_text(json.dumps({
+            "text": "theorem T : True := by\n  exact True.intro"}))
+        output = self.base / "replay-cli"
+        with patch("axiomproof.cli.LeanVerifier") as verifier, patch("axiomproof.cli.open_model") as model:
+            verifier.return_value.version = "test Lean"
+            verifier.return_value.check.side_effect = [(["sorryAx"], "baseline"), ([], "proof")]
+            self.assertEqual(main(["replay", "--project", str(self.project), "--run", str(old),
+                                   "--output", str(output)]), 0)
+            model.assert_not_called()
+            self.assertEqual(verifier.return_value.check.call_count, 2)
+        summary = json.loads((output / "summary.json").read_text())
+        self.assertEqual(summary["mode"], "replay")
+        self.assertEqual(summary["models"][0]["status"], "verified_patch_ready")
+
+    def test_live_parser_feedback(self):
+        class Provider:
+            def __init__(self):
+                self.n = 0
+            def generate(self, prompt, **kwargs):
+                self.n += 1
+                if self.n == 1:
+                    return {"text": "theorem T : False := by\n  exact bad"}
+                assert "previous response was rejected" in prompt
+                return {"text": "theorem T : True := by\n  exact True.intro"}
+        class Verifier:
+            def check(self, source, theorem, timeout):
+                return [], "ok"
+        out = self.base / "out"
+        out.mkdir()
+        result = search(self.project, self.task, self.source, Verifier(), Provider(), out,
+                        candidates=2, seconds=10, max_tokens=20, total_tokens=100,
+                        verify_seconds=2, seed=42, temperature=.4)
+        self.assertEqual(result["status"], "verified_patch_ready")
+        self.assertEqual(result["parse_rejections"], 1)
 
     def test_feedback_repair(self):
         class Provider:
