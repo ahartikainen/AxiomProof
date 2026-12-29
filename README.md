@@ -195,3 +195,26 @@ and validate discovery, parser, adapter calls, repair feedback, axiom rejection,
 snapshot and patch safety. Live Lean compilation, Bubblewrap namespace operation
 with Lean, actual LLM calls, Charon/Aeneas translation and AxiomAD proof-batch
 execution require your environment and were not run while building this package.
+
+## GitHub Actions
+
+The [AxiomProof CI workflow](https://github.com/ahartikainen/AxiomProof/actions/workflows/ci.yml)
+runs on pull requests into `main`, pushes to `main`, version tags and manual
+dispatches. It has read-only repository permissions and requires no model weights,
+inference service, API key, or publishing credentials.
+
+- Python 3.11–3.14 unit checks on Linux.
+- Build the wheel and source distribution, validate distribution metadata, and
+  smoke-test clean installations outside the source checkout. Download
+  `zip-axiomproof-package` from the workflow run's artifacts.
+- A separate real Lean integration test using the pinned demo toolchain,
+  Bubblewrap and a deterministic command-adapter fixture. It checks a type
+  error, an unapproved transitive axiom, and a valid axiom-free proof, as well
+  as patch applicability and source immutability. Download
+  `zip-axiomproof-lean-evidence` for logs and receipts.
+
+The integration job requires the actual sandbox; it fails if the runner does
+not support the needed namespaces. The fixture is not an LLM benchmark.
+CI does not publish to PyPI, create releases, or automatically merge changes.
+The package artifact tests distribution integrity, not the success of the
+separate Lean integration job: review both job statuses before using the package.
