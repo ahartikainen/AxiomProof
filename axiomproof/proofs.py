@@ -220,7 +220,13 @@ class LeanVerifier:
                 self.paths.append("/deps/.lake/" + str(p.relative_to(lake_root)))
             elif p.is_relative_to(self.toolchain):
                 self.paths.append("/toolchain/" + str(p.relative_to(self.toolchain)))
-            elif p.is_dir() and any(p.is_relative_to(r) for r in roots):
+            elif any(p.is_relative_to(r) for r in roots):
+                # Lake lists build directories even for packages with no compiled modules.
+                # A missing search directory contributes no imports and cannot be mounted.
+                if not p.exists():
+                    continue
+                if not p.is_dir():
+                    raise RuntimeError(f"Approved LEAN_PATH entry is not a directory: {p}")
                 mount = f"/deps/external-{len(self.external)}"
                 self.external.append((str(p), mount))
                 self.paths.append(mount)
