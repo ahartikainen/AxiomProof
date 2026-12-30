@@ -13,7 +13,8 @@ import time
 from . import __version__
 from .common import digest, read_json, write_json
 from .models import discover, selected, open_model
-from .proofs import AXIOMS, LeanVerifier, load_task, make_task, scan, search
+from .proofs import AXIOMS, LeanVerifier, load_task, make_task, scan, search, verify_with_retry
+from .campaign import campaign, plan, prepare_benchmark
 from .native import native_run
 
 
@@ -45,6 +46,7 @@ def parser():
     sub = p.add_subparsers(dest="action", required=True)
     c = sub.add_parser("check", help="Inspect active environment")
     c.add_argument("--project", type=Path)
+    c.add_argument("--lean-threads", type=positive, default=2)
     c.add_argument("--dependency-root", action="append", default=[], type=Path)
     d = sub.add_parser("discover", help="Inventory local GGUF files and write model config")
     d.add_argument("--root", required=True, type=Path)
@@ -80,6 +82,7 @@ def parser():
     r.add_argument("--total-tokens", type=positive, default=16384)
     r.add_argument("--verify-seconds", type=positive, default=90)
     r.add_argument("--memory-mib", type=positive, default=8192)
+    r.add_argument("--lean-threads", type=positive, default=2)
     r.add_argument("--seed", type=int, default=42)
     r.add_argument("--temperature", type=float, default=0.4)
     replay = sub.add_parser("replay", help="Verify saved responses without inference")
@@ -90,7 +93,38 @@ def parser():
     replay.add_argument("--seconds", type=positive, default=180, help="Verification seconds per model")
     replay.add_argument("--verify-seconds", type=positive, default=90)
     replay.add_argument("--memory-mib", type=positive, default=8192)
+    replay.add_argument("--lean-threads", type=positive, default=2)
     replay.add_argument("--dependency-root", action="append", default=[], type=Path)
+    q = sub.add_parser("campaign-plan", help="Freeze a reviewed selection of proof holes")
+    project_arg(q)
+    output_arg(q)
+    q.add_argument("--selection", required=True, type=Path)
+    bp = sub.add_parser("benchmark-prepare", help="Create isolated fixture from the existing v0.2 benchmark")
+    bp.add_argument("--benchmark", required=True, type=Path)
+    bp.add_argument("--levels", type=int, nargs="+", choices=range(1, 7), default=[1, 2, 3, 4, 5, 6])
+    output_arg(bp)
+    cp = sub.add_parser("campaign", help="Run/resume a model-major frozen proof queue")
+    project_arg(cp)
+    output_arg(cp)
+    cp.add_argument("--queue", required=True, type=Path)
+    cp.add_argument("--config", required=True, type=Path)
+    cp.add_argument("--model", required=True, action="append", help="Exact model ID; repeat to select more")
+    cp.add_argument("--mode", choices=["fallback", "compare"], default="fallback")
+    cp.add_argument("--resume", action="store_true")
+    cp.add_argument("--allow-remote", action="store_true")
+    cp.add_argument("--dependency-root", action="append", default=[], type=Path)
+    cp.add_argument("--knowledge", type=Path)
+    cp.add_argument("--seconds", type=positive, default=28800, help="Wall-clock budget per invocation, including startup")
+    cp.add_argument("--task-seconds", type=positive, default=300)
+    cp.add_argument("--candidates", type=positive, default=16)
+    cp.add_argument("--startup-timeout", type=positive, default=600)
+    cp.add_argument("--max-tokens", type=positive, default=1024)
+    cp.add_argument("--total-tokens", type=positive, default=8192)
+    cp.add_argument("--verify-seconds", type=positive, default=90)
+    cp.add_argument("--memory-mib", type=positive, default=8192)
+    cp.add_argument("--lean-threads", type=positive, default=2)
+    cp.add_argument("--seed", type=int, default=42)
+    cp.add_argument("--temperature", type=float, default=0.4)
     b = sub.add_parser("benchmark", help="Forward to installed S1.1 benchmark (unchanged)")
     project_arg(b)
     b.add_argument("args", nargs=argparse.REMAINDER)
@@ -118,8 +152,8 @@ def check(args):
         version = "not installed (optional)"
     print(f"lean-lsp-mcp package: {version}")
     if args.project:
-        verifier = LeanVerifier(args.project, dependency_roots=args.dependency_root)
-        axioms, detail = verifier.check("theorem axiomproof_probe : True := True.intro\n", "axiomproof_probe", 90)
+        verifier = LeanVerifier(args.project, dependency_roots=args.dependency_root, threads=args.lean_threads)
+        axioms, detail, _, _ = verify_with_retry(verifier, "theorem axiomproof_probe : True := True.intro\n", "axiomproof_probe", 90)
         print(verifier.version)
         if axioms != []:
             print("Isolated compile/audit: FAILED\n" + detail)
@@ -129,10 +163,10 @@ def check(args):
 
 
 def check_baseline(project, task, source, out, args):
-    verifier = LeanVerifier(project, args.memory_mib, args.dependency_root)
-    axioms, detail = verifier.check(source, task["theorem"], args.verify_seconds)
+    verifier = LeanVerifier(project, args.memory_mib, args.dependency_root, args.lean_threads)
+    axioms, detail, kind, checks = verify_with_retry(verifier, source, task["theorem"], args.verify_seconds)
     (out / "baseline.log").write_text(detail)
-    write_json(out / "baseline.json", {"axioms": axioms, "lean": verifier.version})
+    write_json(out / "baseline.json", {"axioms": axioms, "lean": verifier.version, "kind": kind, "verification_checks": checks})
     if axioms is None or "sorryAx" not in axioms or not set(axioms) - {"sorryAx"} <= set(task["allowed_axioms"]):
         raise RuntimeError("Baseline target must compile, depend on sorryAx, and have no other unapproved axioms; see baseline.log")
     return verifier
@@ -161,7 +195,7 @@ def run(args):
         "total_tokens": args.total_tokens, "candidates": args.candidates,
         "seconds_per_model": args.seconds, "verify_seconds": args.verify_seconds,
         "startup_timeout": args.startup_timeout, "memory_mib": args.memory_mib,
-        "allow_remote": args.allow_remote, "dependency_roots": [str(p) for p in args.dependency_root],
+        "lean_threads": args.lean_threads, "allow_remote": args.allow_remote, "dependency_roots": [str(p) for p in args.dependency_root],
     })
     verifier = check_baseline(project, task, source, out, args)
     results = []
@@ -224,7 +258,7 @@ def replay_run(args):
     write_json(out / "settings.json", {"source_run": str(previous), "mode": "replay",
                "candidates": args.candidates, "seconds_per_model": args.seconds,
                "verify_seconds": args.verify_seconds, "memory_mib": args.memory_mib,
-               "dependency_roots": [str(p) for p in args.dependency_root]})
+               "lean_threads": args.lean_threads, "dependency_roots": [str(p) for p in args.dependency_root]})
     verifier = check_baseline(project, task, source, out, args)
     results = []
     summary = {"task": task["id"], "commit": task["commit"], "models": results,
@@ -277,6 +311,14 @@ def main(argv=None):
             return run(args)
         if args.action == "replay":
             return replay_run(args)
+        if args.action == "campaign-plan":
+            new_file(args.output, plan(args.project, read_json(args.selection)))
+            print(f"Frozen campaign queue: {args.output}")
+            return 0
+        if args.action == "benchmark-prepare":
+            return prepare_benchmark(args.benchmark, args.output, args.levels)
+        if args.action == "campaign":
+            return campaign(args)
         if args.action == "benchmark":
             forwarded = args.args[1:] if args.args and args.args[0] == "--" else args.args
             return subprocess.call([sys.executable, "-m", "runner.proof_generator", *forwarded], cwd=args.project)

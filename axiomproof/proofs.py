@@ -193,9 +193,10 @@ def parse_audit(output, code, theorem):
 
 class LeanVerifier:
     """Compile and audit in separate offline sandboxes, using trusted cached imports."""
-    def __init__(self, project, memory_mib=8192, dependency_roots=()):
+    def __init__(self, project, memory_mib=8192, dependency_roots=(), threads=2):
         self.project = Path(project).resolve()
         self.memory_mib = memory_mib
+        self.threads = threads
         self.bwrap = shutil.which("bwrap")
         if not self.bwrap or not shutil.which("prlimit"):
             raise RuntimeError("bwrap and prlimit are required; no unsandboxed fallback")
@@ -208,12 +209,15 @@ class LeanVerifier:
         self.paths = ["/work"]
         self.external = []
         roots = [Path(p).expanduser().resolve() for p in dependency_roots]
+        lake_root = (self.project / ".lake").resolve()
+        if lake_root != self.project / ".lake" and not any(lake_root.is_relative_to(r) for r in roots):
+            raise RuntimeError("External .lake cache requires explicit --dependency-root approval")
         for raw in paths.split(os.pathsep):
             if not raw:
                 continue
             p = (self.project / raw).resolve()
-            if p.is_relative_to(self.project / ".lake"):
-                self.paths.append("/deps/" + str(p.relative_to(self.project)))
+            if p.is_relative_to(lake_root):
+                self.paths.append("/deps/.lake/" + str(p.relative_to(lake_root)))
             elif p.is_relative_to(self.toolchain):
                 self.paths.append("/toolchain/" + str(p.relative_to(self.toolchain)))
             elif p.is_dir() and any(p.is_relative_to(r) for r in roots):
@@ -236,9 +240,10 @@ class LeanVerifier:
                  "--ro-bind", str(self.toolchain), "/toolchain",
                  "--bind", str(work), "/work", "--chdir", "/work",
                  "--setenv", "HOME", "/home", "--setenv", "PATH", "/toolchain/bin:/usr/bin:/bin",
+                 "--setenv", "LEAN_NUM_THREADS", str(self.threads),
                  "--setenv", "LEAN_PATH", ":".join(self.paths), "--setenv", "LANG", "C.UTF-8",
                  "--", "/usr/bin/prlimit", f"--as={self.memory_mib * 1024**2}",
-                 "--fsize=268435456", "--", "/toolchain/bin/lean"]
+                 "--fsize=268435456", "--", "/toolchain/bin/lean", f"--threads={self.threads}"]
         return argv
 
     def check(self, source, theorem, timeout):
@@ -249,7 +254,7 @@ class LeanVerifier:
             (work / "AxiomProofCandidate.lean").write_text(source, encoding="utf-8")
             code, compile_log = execute(self.args(work) + ["-o", "AxiomProofCandidate.olean", "AxiomProofCandidate.lean"], timeout)
             if code or re.search(r"\berror:", compile_log):
-                return None, compile_log
+                return None, compile_log + ("\nVerification process timed out" if code == 124 else "")
             module = work / "AxiomProofCandidate.olean"
             if not module.is_file() or module.is_symlink():
                 return None, compile_log + "\nMissing compiled module"
@@ -266,7 +271,35 @@ class LeanVerifier:
                 if left <= 0:
                     return None, compile_log + "\nAudit time budget exhausted"
                 code, log = execute(self.args(target) + ["Audit.lean"], left)
-            return parse_audit(log, code, theorem), compile_log + "\n--- independent audit ---\n" + log
+            return parse_audit(log, code, theorem), compile_log + "\n--- independent audit ---\n" + log + ("\nVerification process timed out" if code == 124 else "")
+
+
+def verification_kind(axioms, detail):
+    if axioms is not None:
+        return "audited"
+    lower = detail.lower()
+    if any(x in lower for x in ("failed to create thread", "resource temporarily unavailable",
+                               "out of memory", "std::bad_alloc", "cannot allocate memory",
+                               "bwrap:", "prlimit:", "permission denied")):
+        return "resource_failure"
+    if "verification process timed out" in lower or "audit time budget exhausted" in lower:
+        return "verification_timeout"
+    return "lean_failure"
+
+
+def verify_with_retry(verifier, source, theorem, timeout):
+    """Retry infrastructure resource failures once, sharing the same time budget."""
+    start = time.monotonic()
+    axioms, detail = verifier.check(source, theorem, timeout)
+    kind = verification_kind(axioms, detail)
+    checks = 1
+    left = timeout - (time.monotonic() - start)
+    if kind == "resource_failure" and left > 0.1:
+        axioms, second = verifier.check(source, theorem, left)
+        kind = verification_kind(axioms, second)
+        detail = detail + "\n--- resource retry ---\n" + second
+        checks = 2
+    return axioms, detail, kind, checks
 
 
 def rank(detail):
@@ -383,13 +416,16 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
             candidate = render(source, task, body)
             name.with_suffix(".body").write_text(body)
             name.with_suffix(".lean").write_text(candidate)
-            axioms, detail = verifier.check(candidate, task["theorem"], min(verify_seconds, remaining()))
+            axioms, detail, kind, checks = verify_with_retry(verifier, candidate, task["theorem"], min(verify_seconds, remaining()))
             name.with_suffix(".log").write_text(detail)
             passed = axioms is not None and set(axioms) <= set(task["allowed_axioms"])
             attempts.append({"id": idx, "parent": parent["id"] if parent else None, "axioms": axioms,
-                             "passed": passed, "repairable": axioms is None, "rank": rank(detail)})
+                             "passed": passed, "repairable": kind == "lean_failure", "rank": rank(detail),
+                             "verification_kind": kind, "verification_checks": checks})
             receipt("running")
             print(f"  candidate {idx}: {'VERIFIED' if passed else 'FAILED'}", flush=True)
+            if kind in ("resource_failure", "verification_timeout"):
+                return receipt(kind)
             if passed:
                 # Check that the exact source snapshot remains unchanged.
                 load_task(project, task)
