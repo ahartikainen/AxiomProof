@@ -353,3 +353,109 @@ responses, candidate files, Lean diagnostics and audit results are retained.
 Resume identifies model files by shard size and modification time, not by full
 content hash; trusted compiled dependencies and external adapter internals must
 also remain unchanged. Do not change them during a campaign.
+
+## Local model screening and load diagnostics (0.2.1)
+
+The existing `campaign` command still supports explicitly selected models.
+The new `screen` command is the same resumable runner with quick comparison
+defaults: 60 seconds per task, 4 candidate requests, 512 tokens per request,
+2,048 tokens total and compare mode. `--all-models` explicitly selects only
+local llama.cpp entries from the trusted models JSON (never HTTP or command
+adapters automatically). Optional `--model-match` is a case-insensitive regex
+against model IDs, e.g. `--model-match 'Q4|Q6'`. Explicit `--model` IDs can
+still select any adapter, with the same remote opt-in rules.
+
+### 1. Diagnose model loading separately
+
+```bash
+WORK=~/local-ai/axiomproof-work
+MODEL="DeepSeek-Prover-V2-7B/DeepSeek-Prover-V2-7B-Q6_K.gguf"
+LOAD="$WORK/load-$(date +%Y%m%d-%H%M%S)"
+axiomproof load-test --config "$WORK/models.json" --model "$MODEL" \
+    --load-modes auto none mmap dio --repetitions 1 \
+    --startup-timeout 600 --generation-timeout 60 \
+    --threads 16 --context 4096 --no-warmup --output "$LOAD"
+```
+
+Measures managed server readiness, elapsed first request, reported completion
+tokens and total wall time. It does not load Lean or generate proofs. Modes
+must be supported by your installed llama.cpp build. The same small prompt and
+sampling settings are used; reasoning models can return empty visible text
+even when they generate tokens. Failed/unsupported modes do not prevent
+testing other modes. Output is checkpointed after each mode. Repetitions run
+in the requested order; there is no OS cache flush, so cold versus warm cache
+and deferred page faults can affect results. Use the first request plus load
+time, not load time alone, when comparing. Actual decode-only rate and peak
+RAM/VRAM are not measured by this command.
+
+### 2. Quick screening in one command
+
+Prepare a 10-task fixture with `benchmark-prepare --levels 1 2` as above, or
+reuse an existing fixture. In the following, choose the exact fixture and
+loading mode from the tests (example: auto):
+
+```bash
+WORK=~/local-ai/axiomproof-work
+BENCH=~/local-ai/lean-agent-benchmark
+FIXTURE=/path/to/existing/benchmark-fixture
+SCREEN="$WORK/screen-$(date +%Y%m%d-%H%M%S)"
+axiomproof screen --project "$FIXTURE/project" --queue "$FIXTURE/queue.json" \
+    --dependency-root "$BENCH/.lake" --config "$WORK/models.json" --all-models \
+    --seconds 43200 --task-seconds 60 --candidates 4 --max-tokens 512 \
+    --total-tokens 2048 --startup-timeout 600 --lean-threads 2 \
+    --memory-mib 32768 --load-mode auto --threads 16 --context 4096 \
+    --no-warmup --output "$SCREEN"
+```
+
+Use `--task-limit 1` for a smaller compatibility smoke test (first frozen
+task); ideally run the ten-task screen directly to avoid reloading every
+model twice. To continue interrupted work use the same arguments and output
+directory, add `--resume`, and choose another invocation time budget if
+needed. The queue hash, optional task limit, model identity and other settings
+are frozen. Missing model files are recorded as startup failures instead of
+blocking unrelated models. A request that consumes the task deadline is
+treated as a task budget outcome, not a model adapter failure. Campaign
+deadlines are soft; process cleanup and individual requests can extend them.
+The existing source/axiom checks and patch-only safeguards are unchanged.
+
+### 3. Report and select the next stage
+
+```bash
+REPORT="$WORK/report-$(date +%Y%m%d-%H%M%S)"
+axiomproof benchmark-report --run "$SCREEN" --top 8 --output "$REPORT"
+```
+
+Reports can be generated during a run from an atomic campaign checkpoint.
+They include a table in the terminal and report.json, report.csv, and
+shortlist.json. Ranking requires completed coverage of every non-rejected
+baseline task in compare mode and at least one verified proof; unsuccessful
+completed tasks count as failures. Incomplete models, startup failures,
+verification infrastructure failures and fallback-mode results are not ranked.
+A shortlist from a partial report is provisional. Rank by verified count
+first, then verified proofs per active model hour (including startup, search,
+shutdown and prior model sessions, excluding shared preflight). Time/usage
+counters for the latest recorded task attempts are reported independently;
+older campaigns without those fields have unknown timing/rates rather than
+fabricated values. End-to-end token rate includes prompt evaluation/HTTP
+overhead and is only reported if every recorded request reports usage.
+Observed solves within K requests are not statistical pass@K estimates.
+The shortlist freezes the original model config hash. It can select the next
+comparison stage without manually typing IDs:
+
+```bash
+FULL="$WORK/benchmark-full-$(date +%Y%m%d-%H%M%S)"
+axiomproof benchmark-prepare --benchmark "$BENCH" --levels 1 2 3 4 5 6 --output "$FULL"
+axiomproof campaign --project "$FULL/project" --queue "$FULL/queue.json" \
+    --dependency-root "$BENCH/.lake" --config "$WORK/models.json" \
+    --shortlist "$REPORT/shortlist.json" --mode compare --seconds 43200 \
+    --task-seconds 180 --candidates 8 --max-tokens 1024 --total-tokens 8192 \
+    --memory-mib 32768 --lean-threads 2 --startup-timeout 600 \
+    --load-mode auto --threads 16 --context 4096 --no-warmup \
+    --output "$WORK/full-$(date +%Y%m%d-%H%M%S)"
+```
+
+This first progressive workflow is deliberately stage-by-stage: review the
+screening report before starting the deeper benchmark. It does not schedule
+production repositories, dynamically choose model roles or apply proof
+patches. Run a fresh campaign when upgrading versions; reports can also read
+earlier 0.2.0 campaign checkpoints.

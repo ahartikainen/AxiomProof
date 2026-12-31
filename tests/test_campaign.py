@@ -83,6 +83,29 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(read_json(self.out / "summary.json")["verified_pairs"], 4)
         self.assertEqual(self.run_campaign("--resume", "--mode", "fallback"), 2)
 
+    def test_screen_all_local_limits_and_resumes(self):
+        config = {"schema": 1, "models": [{"id": name, "backend": "llama.cpp",
+                  "file": str(self.root / f"{name}.gguf"), "server": "llama-server"}
+                 for name in ("a", "b")]}
+        config["models"].append({"id": "remote", "backend": "http"})
+        write_json(self.config, config)
+        argv = ["screen", "--project", str(self.project), "--queue", str(self.queue),
+                "--config", str(self.config), "--all-models", "--task-limit", "1",
+                "--seconds", "60", "--output", str(self.out)]
+        with patch("axiomproof.campaign.open_model", self.open), patch("axiomproof.campaign.LeanVerifier") as v:
+            v.return_value.version = "fake Lean"
+            v.return_value.check.side_effect = lambda src, theorem, timeout: (
+                (["sorryAx"], "baseline") if "sorry" in src else ([], "proof"))
+            self.assertEqual(main(argv), 0)
+            self.assertEqual(main(argv + ["--resume"]), 0)
+        self.assertEqual(self.loads, ["a", "b"])
+        self.assertEqual(read_json(self.out / "summary.json")["verified_pairs"], 2)
+        self.assertEqual(len(read_json(self.out / "queue.json")["tasks"]), 1)
+        state = read_json(self.out / "campaign.json")
+        self.assertEqual(state["settings"]["candidates"], 4)
+        self.assertEqual(state["settings"]["task_limit"], 1)
+        self.assertIn("elapsed_s", state["sessions"][0]["loads"][0])
+
     def test_llama_override_resume_guard(self):
         # The existing fake provider is enough to exercise frozen settings.
         self.assertEqual(self.run_campaign("--load-mode", "none"), 0)

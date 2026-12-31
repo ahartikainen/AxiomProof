@@ -106,7 +106,7 @@ def main():
     cli("campaign-plan", "campaign-plan", "--project", str(project),
         "--selection", str(selection), "--output", str(queue))
     campaign = evidence / "campaign-run"
-    campaign_args = ["campaign", "--project", str(project), "--queue", str(queue),
+    campaign_args = ["screen", "--mode", "compare", "--project", str(project), "--queue", str(queue),
         "--config", str(config), "--model", "ci-fixture", "--seed", "42",
         "--candidates", "3", "--seconds", "200", "--task-seconds", "80",
         "--verify-seconds", "45", "--max-tokens", "64", "--total-tokens", "192",
@@ -118,6 +118,11 @@ def main():
     cli("campaign-resume", *campaign_args, "--resume")
     summary = json.loads((campaign / "summary.json").read_text())
     assert summary["verified_tasks"] == 2 and not summary["sessions"][-1]["loads"], summary
+    report = evidence / "screen-report"
+    cli("campaign-report", "benchmark-report", "--run", str(campaign), "--output", str(report))
+    leaderboard = json.loads((report / "report.json").read_text())
+    assert leaderboard["models"][0]["verified"] == 2, leaderboard
+    assert leaderboard["shortlist"] == ["ci-fixture"], leaderboard
     run("campaign-checkout-clean", "git", "diff", "--exit-code", "HEAD")
     (evidence / "smoke-result.json").write_text(json.dumps({
         "result": "PASS",
@@ -131,6 +136,7 @@ def main():
         "saved_responses_replayed": True,
         "multi_task_campaign_verified": True,
         "resume_skipped_completed": True,
+        "screen_report_shortlist": True,
     }, indent=2) + "\n", encoding="utf-8")
     print("Real Lean smoke test passed.", flush=True)
 

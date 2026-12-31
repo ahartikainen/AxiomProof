@@ -44,9 +44,15 @@ def model_identity(spec):
         path = Path(spec["file"])
         match = re.search(r"-00001-of-(\d{5})\.gguf$", path.name)
         parts = [path.with_name(path.name.replace("-00001-of-", f"-{i:05d}-of-"))
-                 for i in range(1, int(match[1]) + 1)] if match else [path]
-        result["files"] = [{"path": str(p.resolve()), "size": p.stat().st_size,
-                            "mtime_ns": p.stat().st_mtime_ns} for p in parts]
+                 for i in range(1, int(match[1]) + 1)] if match and 1 <= int(match[1]) <= 1000 else [path]
+        result["files"] = []
+        for p in parts:
+            try:
+                info = p.stat()
+                result["files"].append({"path": str(p.resolve()), "size": info.st_size,
+                                        "mtime_ns": info.st_mtime_ns})
+            except OSError:
+                result["files"].append({"path": str(p.resolve()), "missing_or_unreadable": True})
         server = shutil.which(spec["server"])
         if server:
             p = Path(server).resolve()
@@ -75,6 +81,9 @@ def campaign(args):
         raise ValueError("Unsupported queue schema")
     tasks = queue["tasks"]
     validate_queue(tasks)
+    limit = getattr(args, "task_limit", None)
+    if limit is not None:
+        tasks = tasks[:limit]
     sources = [load_task(project, task) for task in tasks]
     if any(len(s) > 160_000 for s in sources):
         raise ValueError("Source file too large; select smaller reviewed modules")
@@ -94,6 +103,8 @@ def campaign(args):
         "temperature": args.temperature, "allow_remote": args.allow_remote,
         "dependency_roots": [str(p.resolve()) for p in args.dependency_root],
     }
+    if limit is not None:
+        settings["task_limit"] = limit
     overrides = llama_overrides(args)
     if overrides:
         settings["llama_overrides"] = overrides
@@ -112,7 +123,7 @@ def campaign(args):
         else:
             state = {"schema": 1, "settings": settings, "created": now(), "pairs": {},
                      "baselines": {}, "sessions": []}
-            write_json(out / "queue.json", queue)
+            write_json(out / "queue.json", {**queue, "tasks": tasks})
             write_json(state_path, state)
         start = time.monotonic()
         session = {"started": now(), "seconds": args.seconds, "status": "running", "loads": []}
@@ -228,6 +239,7 @@ def campaign(args):
                     for task in tasks:
                         load_task(project, task)
                 finally:
+                    load["elapsed_s"] = round(time.monotonic() - started, 3)
                     checkpoint()
             session["status"] = "complete" if not any(pending(mi, ti) for mi in range(1, len(specs)+1)
                                       for ti in range(1, len(tasks)+1)) else "paused"

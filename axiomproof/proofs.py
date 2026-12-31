@@ -327,6 +327,10 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
     charged = 0
     parse_rejections = 0
     request_count = 0
+    generation_s = verification_s = 0.0
+    reported_completion_tokens = reported_prompt_tokens = 0
+    usage_requests = 0
+    duplicate_bodies = 0
     replay = replay_paths is not None
     header = frozen_header(source, task)
     last_parse_error = None
@@ -337,12 +341,18 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
         row = {"status": final_status, "task": task["id"], "attempts": attempts,
                "charged_tokens": charged, "elapsed_s": round(time.monotonic() - start, 3),
                "requests": request_count, "parse_rejections": parse_rejections,
+               "generation_s": round(generation_s, 3), "verification_s": round(verification_s, 3),
+               "reported_completion_tokens": reported_completion_tokens,
+               "reported_prompt_tokens": reported_prompt_tokens, "usage_requests": usage_requests,
+               "duplicate_bodies": duplicate_bodies,
                "replay": replay}
         write_json(out / "result.json", row)
         return row
 
     for request in range(min(candidates, len(replay_paths)) if replay else candidates):
-        if remaining() <= 0 or len(attempts) >= candidates:
+        if len(attempts) >= candidates:
+            break
+        if remaining() <= 0:
             status = "budget_exhausted"
             break
         if replay:
@@ -393,15 +403,27 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
             stem.with_suffix(".prompt").write_text(prompt, encoding="utf-8")
             request_count += 1
             print(f"  request {request+1}/{candidates}: generating (up to {quota} tokens)", flush=True)
+            gen_start = time.monotonic()
             try:
                 reply = provider.generate(prompt, max_tokens=quota, timeout=remaining(), seed=seed+request, temperature=temperature)
                 write_json(stem.with_suffix(".json"), reply)
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                 charged += quota
                 stem.with_suffix(".error").write_text(type(exc).__name__ + ": model request failed")
-                status = "adapter_error"
+                # A request that consumes the task deadline is a budget outcome,
+                # not an incompatible model; let the campaign continue to the next task.
+                status = "budget_exhausted" if remaining() <= 0 else "adapter_error"
                 break
-            tokens = (reply.get("usage") or {}).get("completion_tokens")
+            finally:
+                generation_s += time.monotonic() - gen_start
+            usage = reply.get("usage") or {}
+            tokens = usage.get("completion_tokens")
+            if type(tokens) is int and tokens >= 0:
+                reported_completion_tokens += tokens
+                usage_requests += 1
+            prompt_tokens = usage.get("prompt_tokens")
+            if type(prompt_tokens) is int and prompt_tokens >= 0:
+                reported_prompt_tokens += prompt_tokens
             charged += tokens if type(tokens) is int and tokens > 0 else quota
         bodies, errors = extract(reply.get("text"), min(4, candidates - len(attempts)), header)
         stem.with_suffix(".parse.log").write_text("\n".join(errors) + ("\n" if errors else ""))
@@ -415,6 +437,7 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
             if len(attempts) >= candidates or remaining() <= 0:
                 break
             if body in seen:
+                duplicate_bodies += 1
                 continue
             seen.add(body)
             idx = len(attempts) + 1
@@ -422,15 +445,19 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
             candidate = render(source, task, body)
             name.with_suffix(".body").write_text(body)
             name.with_suffix(".lean").write_text(candidate)
+            verify_start = time.monotonic()
             axioms, detail, kind, checks = verify_with_retry(verifier, candidate, task["theorem"], min(verify_seconds, remaining()))
+            verification_s += time.monotonic() - verify_start
             name.with_suffix(".log").write_text(detail)
             passed = axioms is not None and set(axioms) <= set(task["allowed_axioms"])
-            attempts.append({"id": idx, "parent": parent["id"] if parent else None, "axioms": axioms,
+            attempts.append({"id": idx, "request": request_count, "parent": parent["id"] if parent else None, "axioms": axioms,
                              "passed": passed, "repairable": kind == "lean_failure", "rank": rank(detail),
                              "verification_kind": kind, "verification_checks": checks})
             receipt("running")
             print(f"  candidate {idx}: {'VERIFIED' if passed else 'FAILED'}", flush=True)
             if kind in ("resource_failure", "verification_timeout"):
+                if kind == "verification_timeout" and remaining() <= 0:
+                    return receipt("budget_exhausted")
                 return receipt(kind)
             if passed:
                 # Check that the exact source snapshot remains unchanged.
@@ -446,6 +473,8 @@ def search(project, task, source, verifier, provider, out, *, candidates, second
                     (out / "patch-check.log").write_text(log)
                     return receipt("verified_patch_check_failed")
                 return receipt("verified_patch_ready")
+    if status == "exhausted" and remaining() <= 0 and len(attempts) < candidates:
+        status = "budget_exhausted"
     if status == "exhausted" and not attempts and parse_rejections:
         status = "format_exhausted"
     return receipt(status)

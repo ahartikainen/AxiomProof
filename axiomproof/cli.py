@@ -16,6 +16,7 @@ from .models import discover, selected, open_model, llama_overrides
 from .proofs import AXIOMS, LeanVerifier, load_task, make_task, scan, search, verify_with_retry
 from .campaign import campaign, plan, prepare_benchmark
 from .native import native_run
+from .screening import report_campaign, load_test, screening_ids
 
 
 def positive(value):
@@ -58,6 +59,36 @@ def llama_args(parser):
     group.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None)
     group.add_argument("--repack", action=argparse.BooleanOptionalAction, default=None)
 
+
+
+def campaign_args(cp, quick=False):
+    project_arg(cp)
+    llama_args(cp)
+    output_arg(cp)
+    cp.add_argument("--queue", required=True, type=Path)
+    cp.add_argument("--config", required=True, type=Path)
+    selection = cp.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--model", action="append", help="Exact model ID; repeat to select more")
+    selection.add_argument("--all-models", action="store_true", help="Select every local llama.cpp model in config")
+    selection.add_argument("--shortlist", type=Path, help="Model IDs from benchmark-report")
+    cp.add_argument("--model-match", help="Case-insensitive ID regex, only with --all-models")
+    cp.add_argument("--task-limit", type=positive, help="Limit to first N frozen tasks (for screening)")
+    cp.add_argument("--mode", choices=["fallback", "compare"], default="compare" if quick else "fallback")
+    cp.add_argument("--resume", action="store_true")
+    cp.add_argument("--allow-remote", action="store_true")
+    cp.add_argument("--dependency-root", action="append", default=[], type=Path)
+    cp.add_argument("--knowledge", type=Path)
+    cp.add_argument("--seconds", type=positive, default=28800, help="Wall-clock budget per invocation, including startup")
+    cp.add_argument("--task-seconds", type=positive, default=60 if quick else 300)
+    cp.add_argument("--candidates", type=positive, default=4 if quick else 16)
+    cp.add_argument("--startup-timeout", type=positive, default=600)
+    cp.add_argument("--max-tokens", type=positive, default=512 if quick else 1024)
+    cp.add_argument("--total-tokens", type=positive, default=2048 if quick else 8192)
+    cp.add_argument("--verify-seconds", type=positive, default=90)
+    cp.add_argument("--memory-mib", type=positive, default=8192)
+    cp.add_argument("--lean-threads", type=positive, default=2)
+    cp.add_argument("--seed", type=int, default=42)
+    cp.add_argument("--temperature", type=float, default=0.4)
 
 def parser():
     p = argparse.ArgumentParser(prog="axiomproof")
@@ -123,29 +154,23 @@ def parser():
     bp.add_argument("--benchmark", required=True, type=Path)
     bp.add_argument("--levels", type=int, nargs="+", choices=range(1, 7), default=[1, 2, 3, 4, 5, 6])
     output_arg(bp)
-    cp = sub.add_parser("campaign", help="Run/resume a model-major frozen proof queue")
-    project_arg(cp)
-    llama_args(cp)
-    output_arg(cp)
-    cp.add_argument("--queue", required=True, type=Path)
-    cp.add_argument("--config", required=True, type=Path)
-    cp.add_argument("--model", required=True, action="append", help="Exact model ID; repeat to select more")
-    cp.add_argument("--mode", choices=["fallback", "compare"], default="fallback")
-    cp.add_argument("--resume", action="store_true")
-    cp.add_argument("--allow-remote", action="store_true")
-    cp.add_argument("--dependency-root", action="append", default=[], type=Path)
-    cp.add_argument("--knowledge", type=Path)
-    cp.add_argument("--seconds", type=positive, default=28800, help="Wall-clock budget per invocation, including startup")
-    cp.add_argument("--task-seconds", type=positive, default=300)
-    cp.add_argument("--candidates", type=positive, default=16)
-    cp.add_argument("--startup-timeout", type=positive, default=600)
-    cp.add_argument("--max-tokens", type=positive, default=1024)
-    cp.add_argument("--total-tokens", type=positive, default=8192)
-    cp.add_argument("--verify-seconds", type=positive, default=90)
-    cp.add_argument("--memory-mib", type=positive, default=8192)
-    cp.add_argument("--lean-threads", type=positive, default=2)
-    cp.add_argument("--seed", type=int, default=42)
-    cp.add_argument("--temperature", type=float, default=0.4)
+    campaign_args(sub.add_parser("campaign", help="Run/resume a model-major frozen proof queue"))
+    campaign_args(sub.add_parser("screen", help="Quick comparison of local models on a frozen queue"), quick=True)
+    report = sub.add_parser("benchmark-report", help="Summarize campaign coverage, verified proofs and throughput")
+    report.add_argument("--run", required=True, type=Path)
+    report.add_argument("--output", type=Path, help="New directory for report.json, report.csv, shortlist.json")
+    report.add_argument("--top", type=positive, default=8)
+    lt = sub.add_parser("load-test", help="Compare model loading modes without Lean proof search")
+    lt.add_argument("--config", required=True, type=Path)
+    lt.add_argument("--model", required=True, action="append", help="Exact local llama.cpp model IDs")
+    lt.add_argument("--load-modes", nargs="+", choices=["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"],
+                    default=["auto", "none", "mmap", "dio"])
+    lt.add_argument("--startup-timeout", type=positive, default=600)
+    lt.add_argument("--generation-timeout", type=positive, default=60)
+    lt.add_argument("--max-tokens", type=positive, default=32)
+    lt.add_argument("--repetitions", type=positive, default=1)
+    output_arg(lt)
+    llama_args(lt)
     b = sub.add_parser("benchmark", help="Forward to installed S1.1 benchmark (unchanged)")
     project_arg(b)
     b.add_argument("args", nargs=argparse.REMAINDER)
@@ -339,8 +364,13 @@ def main(argv=None):
             return 0
         if args.action == "benchmark-prepare":
             return prepare_benchmark(args.benchmark, args.output, args.levels)
-        if args.action == "campaign":
+        if args.action in ("campaign", "screen"):
+            args.model = screening_ids(read_json(args.config), args)
             return campaign(args)
+        if args.action == "benchmark-report":
+            return report_campaign(args)
+        if args.action == "load-test":
+            return load_test(args)
         if args.action == "benchmark":
             forwarded = args.args[1:] if args.args and args.args[0] == "--" else args.args
             return subprocess.call([sys.executable, "-m", "runner.proof_generator", *forwarded], cwd=args.project)
