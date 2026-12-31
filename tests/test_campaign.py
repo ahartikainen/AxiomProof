@@ -83,6 +83,14 @@ class CampaignTests(unittest.TestCase):
         self.assertEqual(read_json(self.out / "summary.json")["verified_pairs"], 4)
         self.assertEqual(self.run_campaign("--resume", "--mode", "fallback"), 2)
 
+    def test_llama_override_resume_guard(self):
+        # The existing fake provider is enough to exercise frozen settings.
+        self.assertEqual(self.run_campaign("--load-mode", "none"), 0)
+        settings = read_json(self.out / "campaign.json")["settings"]
+        self.assertEqual(settings["llama_overrides"], {"load_mode": "none"})
+        self.assertEqual(self.run_campaign("--resume", "--load-mode", "none"), 0)
+        self.assertEqual(self.run_campaign("--resume", "--load-mode", "mmap"), 2)
+
     def test_adapter_failure_can_resume(self):
         self.failure = RuntimeError("offline")
         self.assertEqual(self.run_campaign(), 1)

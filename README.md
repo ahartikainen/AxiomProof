@@ -49,6 +49,26 @@ llama.cpp build and hardware; no quant or model is preferred. The managed server
 one model at a time. If your build requires `--load-mode none`, add it to that entry's
 args. Chat is the default; set `"protocol": "completion"` for raw llama.cpp completion.
 
+### Per-run llama.cpp overrides
+
+Both `axiomproof run` and `axiomproof campaign` accept typed overrides for
+local llama.cpp models, for example:
+
+```bash
+--load-mode none --lazy-mode off --gpu-layers 99 --threads 16 \
+  --context 8192 --fit off --no-warmup --repack
+```
+
+Omitted options retain the configuration defaults. Explicit options replace
+their corresponding flags in the selected model's `args` (or its `context`
+field) without editing the config. They do not apply to HTTP or command models.
+`--threads` controls inference, separately from `--lean-threads`.
+The supplied llama.cpp build must support the requested flags. Loading-mode
+choices are `auto`, `none`, `mmap`, `mlock`, `mmap+mlock`, and `dio`.
+Use `--load-mode none` for WSL-mounted drives if benchmarking shows mmap is slow.
+CLI overrides are recorded in run/campaign settings; changing them requires
+a new campaign directory. The filtered server environment is unchanged.
+
 Other adapters are in `examples/http-models.json`. HTTP chat uses a complete
 OpenAI-compatible chat-completion endpoint (e.g. llama.cpp, local servers implementing
 that protocol); raw completion uses llama.cpp's /completion schema. Choose the exact

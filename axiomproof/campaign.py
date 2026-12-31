@@ -9,7 +9,7 @@ import time
 
 from . import __version__
 from .common import digest, read_json, write_json
-from .models import open_model, selected
+from .models import open_model, selected, llama_overrides
 from .proofs import AXIOMS, LeanVerifier, load_task, make_task, search, verify_with_retry
 
 COMPLETE = {"verified_patch_ready", "exhausted", "format_exhausted", "token_budget", "baseline_rejected", "task_budget_exhausted"}
@@ -78,7 +78,7 @@ def campaign(args):
     sources = [load_task(project, task) for task in tasks]
     if any(len(s) > 160_000 for s in sources):
         raise ValueError("Source file too large; select smaller reviewed modules")
-    specs = selected(read_json(args.config), args.model)
+    specs = selected(read_json(args.config), args.model, args)
     knowledge = args.knowledge.read_text() if args.knowledge else ""
     if len(knowledge) > 32_000:
         raise ValueError("Knowledge file must be at most 32,000 characters")
@@ -94,6 +94,9 @@ def campaign(args):
         "temperature": args.temperature, "allow_remote": args.allow_remote,
         "dependency_roots": [str(p.resolve()) for p in args.dependency_root],
     }
+    overrides = llama_overrides(args)
+    if overrides:
+        settings["llama_overrides"] = overrides
     out.mkdir(parents=True, mode=0o700, exist_ok=args.resume)
     # OS lock is released even after an interrupt or crash.
     with (out / ".lock").open("a") as lock:

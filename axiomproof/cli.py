@@ -12,7 +12,7 @@ import time
 
 from . import __version__
 from .common import digest, read_json, write_json
-from .models import discover, selected, open_model
+from .models import discover, selected, open_model, llama_overrides
 from .proofs import AXIOMS, LeanVerifier, load_task, make_task, scan, search, verify_with_retry
 from .campaign import campaign, plan, prepare_benchmark
 from .native import native_run
@@ -38,6 +38,25 @@ def new_file(path, data):
         raise FileExistsError(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, data)
+
+
+def nonnegative(value):
+    number = int(value)
+    if number < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return number
+
+
+def llama_args(parser):
+    group = parser.add_argument_group("llama.cpp model overrides")
+    group.add_argument("--load-mode", choices=["auto", "none", "mmap", "mlock", "mmap+mlock", "dio"])
+    group.add_argument("--lazy-mode", choices=["auto", "on", "off"])
+    group.add_argument("--gpu-layers", type=nonnegative, help="GPU layers (0 = CPU only)")
+    group.add_argument("--threads", "--llama-threads", type=positive, help="Inference threads, not Lean threads")
+    group.add_argument("--context", "--ctx-size", type=positive, help="Model context tokens")
+    group.add_argument("--fit", choices=["on", "off"], help="Automatic device memory fitting")
+    group.add_argument("--warmup", action=argparse.BooleanOptionalAction, default=None)
+    group.add_argument("--repack", action=argparse.BooleanOptionalAction, default=None)
 
 
 def parser():
@@ -68,6 +87,7 @@ def parser():
     t.add_argument("--allow-axiom", action="append", choices=sorted(AXIOMS), default=[])
     r = sub.add_parser("run", help="Verified patch search; never change project")
     project_arg(r)
+    llama_args(r)
     output_arg(r)
     r.add_argument("--task", required=True, type=Path)
     r.add_argument("--config", required=True, type=Path)
@@ -105,6 +125,7 @@ def parser():
     output_arg(bp)
     cp = sub.add_parser("campaign", help="Run/resume a model-major frozen proof queue")
     project_arg(cp)
+    llama_args(cp)
     output_arg(cp)
     cp.add_argument("--queue", required=True, type=Path)
     cp.add_argument("--config", required=True, type=Path)
@@ -182,7 +203,7 @@ def run(args):
     source = load_task(project, task)
     if len(source) > 160_000:
         raise ValueError("Source file too large for v0.1; select a smaller reviewed proof module")
-    specs = selected(read_json(args.config), args.model)
+    specs = selected(read_json(args.config), args.model, args)
     knowledge = args.knowledge.read_text() if args.knowledge else ""
     if len(knowledge) > 32_000:
         raise ValueError("Knowledge file must be at most 32,000 characters")
@@ -190,6 +211,7 @@ def run(args):
     write_json(out / "task.json", task)
     write_json(out / "settings.json", {
         "config_sha256": digest(args.config.read_bytes()), "model_ids": args.model,
+        "llama_overrides": llama_overrides(args),
         "knowledge_sha256": digest(knowledge.encode()), "seed": args.seed,
         "temperature": args.temperature, "max_tokens": args.max_tokens,
         "total_tokens": args.total_tokens, "candidates": args.candidates,

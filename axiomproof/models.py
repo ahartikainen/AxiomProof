@@ -209,7 +209,70 @@ def open_model(spec, out, startup_timeout, allow_remote=False):
                 pass
 
 
-def selected(config, ids):
+# Restrict CLI overrides to model performance options. In particular, do not
+# pass through arbitrary environment variables or endpoint/security flags.
+LLAMA_VALUE_FLAGS = {
+    "load_mode": ("--load-mode", "-lm"),
+    "lazy_mode": ("--lazy-mode", "-lzm"),
+    "gpu_layers": ("--gpu-layers", "--n-gpu-layers", "-ngl"),
+    "threads": ("--threads", "-t"),
+    "context": ("--ctx-size", "-c"),
+    "fit": ("--fit",),
+}
+LLAMA_TOGGLE_FLAGS = {
+    "warmup": ("--warmup", "--no-warmup"),
+    "repack": ("--repack", "--no-repack", "-nr"),
+}
+
+
+def llama_overrides(options):
+    """Only explicit options, suitable for recording in run/campaign receipts."""
+    return {name: getattr(options, name) for name in
+            (*LLAMA_VALUE_FLAGS, *LLAMA_TOGGLE_FLAGS)
+            if getattr(options, name, None) is not None}
+
+
+def apply_llama_overrides(spec, options):
+    """Return a model spec with CLI settings taking precedence over config."""
+    overrides = llama_overrides(options)
+    if not overrides or spec["backend"] != "llama.cpp":
+        return spec
+    original = spec.get("args", [])
+    if not isinstance(original, list) or not all(isinstance(a, str) for a in original):
+        raise ValueError("llama.cpp args must be an array of strings")
+    args = list(original)
+    result = dict(spec)
+    for name, flags in LLAMA_VALUE_FLAGS.items():
+        if name not in overrides:
+            continue
+        cleaned = []
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in flags:
+                if i + 1 >= len(args) or (args[i + 1].startswith("-")
+                                          and not re.fullmatch(r"-[0-9]+", args[i + 1])):
+                    raise ValueError(f"Missing value for {arg}")
+                i += 2
+                continue
+            if not any(arg.startswith(flag + "=") for flag in flags):
+                cleaned.append(arg)
+            i += 1
+        args = cleaned
+        if name == "context":
+            # open_model supplies context separately as a fixed -c argument.
+            result["context"] = overrides[name]
+        else:
+            args.extend([flags[0], str(overrides[name])])
+    for name, flags in LLAMA_TOGGLE_FLAGS.items():
+        if name in overrides:
+            args = [arg for arg in args if arg not in flags]
+            args.append(flags[0] if overrides[name] else flags[1])
+    result["args"] = args
+    return result
+
+
+def selected(config, ids, options=None):
     if config.get("schema") != 1 or not isinstance(config.get("models"), list):
         raise ValueError("Invalid models configuration")
     entries = config["models"]
@@ -220,4 +283,4 @@ def selected(config, ids):
         raise ValueError("Select one or more exact model ids")
     if any(i not in lookup for i in ids):
         raise ValueError("Unknown model id; run 'axiomproof models'")
-    return [lookup[i] for i in ids]
+    return [apply_llama_overrides(lookup[i], options) for i in ids]
